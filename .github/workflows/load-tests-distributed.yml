@@ -1,0 +1,383 @@
+name: Distributed Load Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      users_per_container:
+        description: 'Virtual users per container'
+        required: true
+        default: '2000'
+        type: string
+      rampup:
+        description: 'Ramp-up time in seconds'
+        required: true
+        default: '300'
+        type: string
+      duration:
+        description: 'Test duration in seconds'
+        required: true
+        default: '600'
+        type: string
+      target_host:
+        description: 'Target host to test'
+        required: true
+        default: 'www.google.com'
+        type: string
+      jmx_file:
+        description: 'JMX test file (relative to tests/ directory)'
+        required: true
+        default: 'google-search-load-test.jmx'
+        type: string
+      enable_burst:
+        description: 'Enable login burst thread group'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  PRIMARY_REGION: us-east-1
+  REGIONS_CONFIG_PATH: config/regions.json
+
+jobs:
+  upload-test-file:
+    name: Upload Test File
+    runs-on: ubuntu-latest
+    outputs:
+      test_id: ${{ steps.generate-id.outputs.test_id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Generate Test ID
+        id: generate-id
+        run: |
+          TEST_ID="test-$(date +%Y%m%d-%H%M%S)-${{ github.run_id }}"
+          echo "test_id=${TEST_ID}" >> $GITHUB_OUTPUT
+          echo "Generated Test ID: ${TEST_ID}"
+
+      - name: Upload JMX file to S3
+        run: |
+          if [[ ! -f "tests/${{ inputs.jmx_file }}" ]]; then
+            echo "Error: JMX file 'tests/${{ inputs.jmx_file }}' not found in repository."
+            exit 1
+          fi
+          aws s3 cp tests/${{ inputs.jmx_file }} s3://${{ secrets.LOAD_TEST_S3_BUCKET }}/tests/
+
+  run-distributed-test:
+    name: Run Multi-Region Load Test
+    runs-on: ubuntu-latest
+    needs: upload-test-file
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Read regions config and calculate totals
+        id: config
+        run: |
+          CONFIG_FILE="${REGIONS_CONFIG_PATH}"
+
+          # Extract region info
+          REGIONS=$(jq -r '.regions | keys[]' "${CONFIG_FILE}")
+          PRIMARY_REGION=$(jq -r '.primary_region' "${CONFIG_FILE}")
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+          # Calculate totals
+          TOTAL_CONTAINERS=0
+          REGIONS_SUMMARY=""
+          REGIONS_CONFIG_JSON="{"
+          first=true
+
+          for region in ${REGIONS}; do
+            max_containers=$(jq -r ".regions[\"${region}\"].max_containers" "${CONFIG_FILE}")
+            TOTAL_CONTAINERS=$((TOTAL_CONTAINERS + max_containers))
+            REGIONS_SUMMARY="${REGIONS_SUMMARY}  ${region}: ${max_containers} containers\n"
+
+            if [[ "${first}" != "true" ]]; then
+              REGIONS_CONFIG_JSON="${REGIONS_CONFIG_JSON},"
+            fi
+            REGIONS_CONFIG_JSON="${REGIONS_CONFIG_JSON}\"${region}\":${max_containers}"
+            first=false
+          done
+          REGIONS_CONFIG_JSON="${REGIONS_CONFIG_JSON}}"
+
+          TOTAL_USERS=$((TOTAL_CONTAINERS * ${{ inputs.users_per_container }}))
+
+          echo "account_id=${ACCOUNT_ID}" >> $GITHUB_OUTPUT
+          echo "total_containers=${TOTAL_CONTAINERS}" >> $GITHUB_OUTPUT
+          echo "total_users=${TOTAL_USERS}" >> $GITHUB_OUTPUT
+          echo "regions_config_json=${REGIONS_CONFIG_JSON}" >> $GITHUB_OUTPUT
+
+          echo ""
+          echo "=========================================="
+          echo "Multi-Region Distributed Load Test"
+          echo "=========================================="
+          echo "Test ID: ${{ needs.upload-test-file.outputs.test_id }}"
+          echo -e "Regions:\n${REGIONS_SUMMARY}"
+          echo "Total Containers: ${TOTAL_CONTAINERS}"
+          echo "Users per Container: ${{ inputs.users_per_container }}"
+          echo "Total Concurrent Users: ${TOTAL_USERS}"
+          echo "Ramp-up: ${{ inputs.rampup }}s"
+          echo "Duration: ${{ inputs.duration }}s"
+          echo "Target: ${{ inputs.target_host }}"
+          echo "=========================================="
+
+      - name: Start Step Functions in all regions
+        id: start-executions
+        run: |
+          CONFIG_FILE="${REGIONS_CONFIG_PATH}"
+          REGIONS=$(jq -r '.regions | keys[]' "${CONFIG_FILE}")
+          ACCOUNT_ID="${{ steps.config.outputs.account_id }}"
+          TEST_ID="${{ needs.upload-test-file.outputs.test_id }}"
+
+          for region in ${REGIONS}; do
+            max_containers=$(jq -r ".regions[\"${region}\"].max_containers" "${CONFIG_FILE}")
+            SF_ARN="arn:aws:states:${region}:${ACCOUNT_ID}:stateMachine:load-test-orchestrator"
+
+            echo "Starting Step Function in ${region} (${max_containers} containers)..."
+
+            INPUT_JSON=$(cat <<EOF
+          {
+            "testId": "${TEST_ID}",
+            "jmxFile": "s3://${{ secrets.LOAD_TEST_S3_BUCKET }}/tests/${{ inputs.jmx_file }}",
+            "containers": ${max_containers},
+            "usersPerContainer": ${{ inputs.users_per_container }},
+            "duration": ${{ inputs.duration }},
+            "rampup": ${{ inputs.rampup }},
+            "targetHost": "${{ inputs.target_host }}",
+            "adminEmail": "${{ secrets.E2E_ADMIN_USER_EMAIL }}",
+            "adminPassword": "${{ secrets.E2E_ADMIN_USER_PASSWORD }}",
+            "enableBurst": ${{ inputs.enable_burst }},
+            "resultPrefix": "${region}"
+          }
+          EOF
+            )
+
+            EXECUTION_ARN=$(aws stepfunctions start-execution \
+              --region "${region}" \
+              --state-machine-arn "${SF_ARN}" \
+              --name "${TEST_ID}-${region}" \
+              --input "${INPUT_JSON}" \
+              --query 'executionArn' \
+              --output text)
+
+            echo "  Execution ARN: ${EXECUTION_ARN}"
+
+            # Save to file for polling step
+            echo "${region}=${EXECUTION_ARN}" >> /tmp/execution_arns.txt
+          done
+
+          echo "All Step Functions started."
+
+      - name: Wait for all executions to complete
+        run: |
+          echo "Waiting for all regional executions to complete..."
+          echo ""
+
+          START_TIME=$(date +%s)
+          ALL_COMPLETE=false
+          ANY_FAILED=false
+
+          while [[ "${ALL_COMPLETE}" != "true" ]]; do
+            ALL_COMPLETE=true
+            ANY_FAILED=false
+
+            while IFS='=' read -r region execution_arn; do
+              STATUS=$(aws stepfunctions describe-execution \
+                --region "${region}" \
+                --execution-arn "${execution_arn}" \
+                --query 'status' \
+                --output text)
+
+              CURRENT_TIME=$(date +%s)
+              ELAPSED=$((CURRENT_TIME - START_TIME))
+
+              if [[ "${STATUS}" == "RUNNING" ]]; then
+                ALL_COMPLETE=false
+                echo "[$(date -u +%H:%M:%S)] ${region}: ${STATUS} (elapsed: ${ELAPSED}s)"
+              elif [[ "${STATUS}" == "SUCCEEDED" ]]; then
+                echo "[$(date -u +%H:%M:%S)] ${region}: SUCCEEDED"
+              else
+                echo "[$(date -u +%H:%M:%S)] ${region}: ${STATUS} - FAILED!"
+                ANY_FAILED=true
+              fi
+            done < /tmp/execution_arns.txt
+
+            if [[ "${ALL_COMPLETE}" != "true" ]]; then
+              sleep 30
+            fi
+          done
+
+          echo ""
+          echo "All regional executions complete."
+
+          if [[ "${ANY_FAILED}" == "true" ]]; then
+            echo "WARNING: Some regions had failures. Proceeding with aggregation anyway."
+          fi
+
+      - name: Run result aggregator
+        run: |
+          ACCOUNT_ID="${{ steps.config.outputs.account_id }}"
+          TEST_ID="${{ needs.upload-test-file.outputs.test_id }}"
+          REGIONS_CONFIG='${{ steps.config.outputs.regions_config_json }}'
+          TOTAL_CONTAINERS="${{ steps.config.outputs.total_containers }}"
+
+          echo "Starting result aggregator in ${PRIMARY_REGION}..."
+
+          # Get network configuration
+          VPC_ID=$(aws ec2 describe-vpcs --region "${PRIMARY_REGION}" --filters "Name=isDefault,Values=true" --query 'Vpcs[0].VpcId' --output text)
+          SUBNETS=$(aws ec2 describe-subnets --region "${PRIMARY_REGION}" --filters "Name=vpc-id,Values=${VPC_ID}" --query 'Subnets[*].SubnetId' --output text | tr '\t' ',')
+          SG_ID=$(aws ec2 describe-security-groups --region "${PRIMARY_REGION}" --filters "Name=group-name,Values=load-test-jmeter-sg" --query 'SecurityGroups[0].GroupId' --output text)
+
+          # Build overrides JSON with jq to properly escape nested REGIONS_CONFIG
+          OVERRIDES=$(jq -n \
+            --arg test_id "${TEST_ID}" \
+            --arg s3_bucket "${{ secrets.LOAD_TEST_S3_BUCKET }}" \
+            --arg container_count "${TOTAL_CONTAINERS}" \
+            --arg threads "${{ inputs.users_per_container }}" \
+            --arg rampup "${{ inputs.rampup }}" \
+            --arg duration "${{ inputs.duration }}" \
+            --arg regions "${REGIONS_CONFIG}" \
+            '{containerOverrides:[{name:"result-aggregator",environment:[
+              {name:"TEST_ID",value:$test_id},
+              {name:"S3_BUCKET",value:$s3_bucket},
+              {name:"CONTAINER_COUNT",value:$container_count},
+              {name:"THREADS_PER_CONTAINER",value:$threads},
+              {name:"RAMPUP",value:$rampup},
+              {name:"DURATION",value:$duration},
+              {name:"REGIONS_CONFIG",value:$regions}
+            ]}]}')
+
+          TASK_ARN=$(aws ecs run-task \
+            --region "${PRIMARY_REGION}" \
+            --cluster "load-test-cluster" \
+            --task-definition "load-test-result-aggregator" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG_ID}],assignPublicIp=ENABLED}" \
+            --overrides "${OVERRIDES}" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          echo "Aggregator task started: ${TASK_ARN}"
+
+          # Poll for completion
+          while true; do
+            STATUS=$(aws ecs describe-tasks \
+              --region "${PRIMARY_REGION}" \
+              --cluster "load-test-cluster" \
+              --tasks "${TASK_ARN}" \
+              --query 'tasks[0].lastStatus' \
+              --output text)
+
+            echo "[$(date -u +%H:%M:%S)] Aggregator status: ${STATUS}"
+
+            if [[ "${STATUS}" == "STOPPED" ]]; then
+              EXIT_CODE=$(aws ecs describe-tasks \
+                --region "${PRIMARY_REGION}" \
+                --cluster "load-test-cluster" \
+                --tasks "${TASK_ARN}" \
+                --query 'tasks[0].containers[0].exitCode' \
+                --output text)
+
+              if [[ "${EXIT_CODE}" == "0" ]]; then
+                echo "Aggregator completed successfully."
+              else
+                echo "WARNING: Aggregator exited with code ${EXIT_CODE}"
+              fi
+              break
+            fi
+
+            sleep 15
+          done
+
+      - name: Print results location
+        run: |
+          echo ""
+          echo "=========================================="
+          echo "Results available at:"
+          echo "s3://${{ secrets.LOAD_TEST_S3_BUCKET }}/results/${{ needs.upload-test-file.outputs.test_id }}/"
+          echo "=========================================="
+
+  download-results:
+    name: Download and Archive Results
+    runs-on: ubuntu-latest
+    needs: [upload-test-file, run-distributed-test]
+    if: always() && needs.run-distributed-test.result != 'cancelled'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Download results from S3
+        run: |
+          TEST_PREFIX="s3://${{ secrets.LOAD_TEST_S3_BUCKET }}/results/${{ needs.upload-test-file.outputs.test_id }}"
+          mkdir -p results
+
+          # Download only the aggregated report and summary (not raw per-container JTL files)
+          aws s3 cp "${TEST_PREFIX}/report.html" results/report.html || true
+          aws s3 cp "${TEST_PREFIX}/summary.json" results/summary.json || true
+
+          # Download per-container summary.json files (small, useful for diagnostics)
+          aws s3 cp "${TEST_PREFIX}/" results/ --recursive --exclude "*" --include "*/summary.json" || true
+
+          echo ""
+          echo "Downloaded files:"
+          find results -type f | head -50
+          echo ""
+          echo "All results stored in S3:"
+          echo "  ${TEST_PREFIX}/"
+
+      - name: Upload results artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: distributed-load-test-results-${{ needs.upload-test-file.outputs.test_id }}
+          path: results/
+          retention-days: 30
+
+      - name: Print summary
+        run: |
+          CONFIG_FILE="${REGIONS_CONFIG_PATH}"
+          REGIONS=$(jq -r '.regions | keys[]' "${CONFIG_FILE}")
+          TOTAL_CONTAINERS=0
+          for region in ${REGIONS}; do
+            max_containers=$(jq -r ".regions[\"${region}\"].max_containers" "${CONFIG_FILE}")
+            TOTAL_CONTAINERS=$((TOTAL_CONTAINERS + max_containers))
+          done
+          TOTAL_USERS=$((TOTAL_CONTAINERS * ${{ inputs.users_per_container }}))
+
+          echo ""
+          echo "=========================================="
+          echo "Multi-Region Test Complete"
+          echo "=========================================="
+          echo ""
+          echo "Test ID: ${{ needs.upload-test-file.outputs.test_id }}"
+          echo "Regions: $(echo ${REGIONS} | tr '\n' ' ')"
+          echo "Total Containers: ${TOTAL_CONTAINERS}"
+          echo "Total Users: ${TOTAL_USERS}"
+          echo ""
+          echo "Results have been uploaded as a GitHub Actions artifact."
+          echo "You can also access raw results in S3:"
+          echo "  s3://${{ secrets.LOAD_TEST_S3_BUCKET }}/results/${{ needs.upload-test-file.outputs.test_id }}/"

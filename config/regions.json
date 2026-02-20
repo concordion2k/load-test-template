@@ -1,0 +1,9 @@
+{
+  "primary_region": "us-east-1",
+  "regions": {
+    "us-east-1": { "max_containers": 100, "is_primary": true },
+    "us-east-2": { "max_containers": 100 },
+    "ap-south-1": { "max_containers": 100 },
+    "ap-south-2": { "max_containers": 100 }
+  }
+}

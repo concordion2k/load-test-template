@@ -1,0 +1,78 @@
+name: Load Test Docker Images
+
+on:
+  pull_request:
+    paths:
+      - 'docker/**'
+  push:
+    branches: [main]
+    paths:
+      - 'docker/**'
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  build-jmeter:
+    name: Build JMeter Image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build JMeter image
+        run: |
+          docker build \
+            -t ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test:${{ github.sha }} \
+            -t ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test:latest \
+            docker/jmeter/
+
+      - name: Push JMeter image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker push ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test:${{ github.sha }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test:latest
+
+  build-aggregator:
+    name: Build Result Aggregator Image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Result Aggregator image
+        run: |
+          docker build \
+            -t ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test-result-aggregator:${{ github.sha }} \
+            -t ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test-result-aggregator:latest \
+            docker/result-aggregator/
+
+      - name: Push Result Aggregator image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker push ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test-result-aggregator:${{ github.sha }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/jmeter-load-test-result-aggregator:latest
